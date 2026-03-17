@@ -49,21 +49,23 @@ class Connect4Net(nn.Module):
         )
 
         # Policy head: conv 1x1 → flatten → linear → 7 move logits
+        pf = config.policy_head_filters
         self.policy_head = nn.Sequential(
-            nn.Conv2d(nf, 2, 1, bias=False),
-            nn.BatchNorm2d(2),
+            nn.Conv2d(nf, pf, 1, bias=False),
+            nn.BatchNorm2d(pf),
             nn.ReLU(),
             nn.Flatten(),
-            nn.Linear(2 * rows * cols, cols),
+            nn.Linear(pf * rows * cols, cols),
         )
 
         # Value head: conv 1x1 → flatten → linear → relu → linear → tanh
+        vf = config.value_head_filters
         self.value_head = nn.Sequential(
-            nn.Conv2d(nf, 1, 1, bias=False),
-            nn.BatchNorm2d(1),
+            nn.Conv2d(nf, vf, 1, bias=False),
+            nn.BatchNorm2d(vf),
             nn.ReLU(),
             nn.Flatten(),
-            nn.Linear(rows * cols, 64),
+            nn.Linear(vf * rows * cols, 64),
             nn.ReLU(),
             nn.Linear(64, 1),
             nn.Tanh(),
@@ -102,3 +104,29 @@ class Connect4Net(nn.Module):
         probs = F.softmax(policy_logits, dim=0).cpu().numpy()
 
         return probs, value.item()
+
+    @torch.no_grad()
+    def predict_batch(self, boards: np.ndarray, valid_moves_list: np.ndarray
+                      ) -> tuple[np.ndarray, np.ndarray]:
+        """Batched inference for parallel MCTS.
+
+        Args:
+            boards: (N, 3, 6, 7) float32 numpy array
+            valid_moves_list: (N, 7) binary masks
+
+        Returns:
+            all_probs: (N, 7) move probabilities per board
+            all_values: (N,) scalar values
+        """
+        self.eval()
+        device = next(self.parameters()).device
+        boards_t = torch.from_numpy(boards).to(device)
+        policy_logits, values = self(boards_t)
+
+        # Mask invalid moves per board
+        mask = torch.from_numpy(valid_moves_list).bool().to(device)
+        policy_logits[~mask] = float("-inf")
+        all_probs = F.softmax(policy_logits, dim=1).cpu().numpy()
+        all_values = values.squeeze(1).cpu().numpy()
+
+        return all_probs, all_values

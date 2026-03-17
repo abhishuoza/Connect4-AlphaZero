@@ -35,7 +35,7 @@ class MCTSNode:
     def is_expanded(self) -> bool:
         return len(self.children) > 0
 
-    def select_child(self, c_puct: float) -> tuple[int, "MCTSNode"]:
+    def select_child(self, c_puct: float) -> tuple[int, "MCTSNode | None"]:
         """Pick the child that maximizes PUCT.
 
         PUCT(a) = Q(a) + c_puct * P(a) * sqrt(N_parent) / (1 + N(a))
@@ -51,7 +51,7 @@ class MCTSNode:
         sqrt_parent = math.sqrt(self.visit_count)
 
         for action, child in self.children.items():
-            puct = child.q_value + c_puct * child.prior * sqrt_parent / (1 + child.visit_count)
+            puct = (-child.q_value) + c_puct * child.prior * sqrt_parent / (1 + child.visit_count)
             if puct > best_score:
                 best_score = puct
                 best_action = action
@@ -78,8 +78,9 @@ class MCTSNode:
         CRITICAL: the value is negated at each level because what's good
         for one player is bad for the other. If the leaf evaluation says
         "current player is winning by +0.8", then:
-          - The parent (who just moved) gets +0.8 (it was their good move)
-          - The grandparent gets -0.8 (bad for them)
+          - The leaf gets +0.8 (good for the leaf's current player)
+          - The parent gets -0.8 (bad for the parent's current player)
+          - The grandparent gets +0.8 (good again)
           - And so on...
         """
         self.visit_count += 1
@@ -94,75 +95,87 @@ class MCTS:
     Instead of random rollouts (like vanilla MCTS), we use the neural
     network to evaluate leaf positions and guide the search with its
     policy output. This is the core innovation of AlphaZero.
+
+    Supports two modes:
+    - search(): single-game, calls model.predict() internally (used by play)
+    - select_leaf() / get_action_probs(): decoupled mode for parallel batched
+      self-play, where evaluation is done externally in batches
     """
 
     def __init__(self, model, config: Config):
         self.model = model
         self.config = config
 
-    @torch.no_grad()
-    def search(self, state: Connect4, add_noise: bool = True) -> np.ndarray:
-        """Run MCTS from the given state.
-
-        Args:
-            state: current game state
-            add_noise: if True, add Dirichlet noise to root priors (for self-play exploration)
-
-        Returns:
-            pi: move probability distribution of shape (cols,), proportional to visit counts
-        """
+    def _init_root(self, state: Connect4, add_noise: bool) -> MCTSNode:
+        """Create and expand root node, optionally adding Dirichlet noise."""
         root = MCTSNode(state)
-
-        # Expand root with the neural network's policy
         valid_moves = state.get_valid_moves()
         policy, _ = self.model.predict(state.get_canonical_board(), valid_moves)
         root.expand(policy, valid_moves)
 
-        # Add Dirichlet noise to root priors for exploration during self-play
         if add_noise:
             noise = np.random.dirichlet([self.config.dirichlet_alpha] * len(root.children))
             for i, child in enumerate(root.children.values()):
                 child.prior = (1 - self.config.dirichlet_epsilon) * child.prior + \
                               self.config.dirichlet_epsilon * noise[i]
+        return root
 
-        # Run simulations
-        for _ in range(self.config.num_simulations):
-            node = root
+    @staticmethod
+    def select_leaf(root: MCTSNode, c_puct: float) -> tuple[MCTSNode, float | None]:
+        """Walk down the tree to find a leaf for evaluation.
 
-            # SELECT: walk down the tree picking the best child
-            while node.is_expanded() and not node.state.is_terminal():
-                _, node = node.select_child(self.config.c_puct)
+        Returns:
+            (leaf_node, terminal_value)
+            If terminal_value is not None, the leaf is a terminal state
+            and no neural net evaluation is needed.
+        """
+        node = root
+        while node.is_expanded() and not node.state.is_terminal():
+            _, node = node.select_child(c_puct)
 
-            # EVALUATE the leaf
-            if node.state.is_terminal():
-                # Game is over — use actual outcome instead of network estimate
-                winner = node.state.check_winner()
-                if winner is None:
-                    value = 0.0  # draw
-                else:
-                    # Value from the perspective of the node's current player.
-                    # If the winner is the current player, value = +1.
-                    # But the current player hasn't moved yet — the winner is
-                    # the player who just moved (the parent's player), so
-                    # the current player lost → value = -1.
-                    value = -1.0
-            else:
-                # EXPAND + EVALUATE: use neural net
-                child_valid = node.state.get_valid_moves()
-                child_policy, value = self.model.predict(
-                    node.state.get_canonical_board(), child_valid
-                )
-                node.expand(child_policy, child_valid)
+        if node.state.is_terminal():
+            winner = node.state.check_winner()
+            value = 0.0 if winner is None else -1.0
+            return node, value
 
-            # BACKUP: propagate value up the tree (negated at each level)
-            node.backpropagate(value)
+        return node, None
 
-        # Build the move probability distribution from root visit counts
-        action_probs = np.zeros(self.config.cols)
+    @staticmethod
+    def get_action_probs(root: MCTSNode, num_cols: int) -> np.ndarray:
+        """Extract move probability distribution from root visit counts."""
+        action_probs = np.zeros(num_cols)
         for action, child in root.children.items():
             action_probs[action] = child.visit_count
-
-        # Normalize to get a probability distribution
-        action_probs /= action_probs.sum()
+        total = action_probs.sum()
+        if total > 0:
+            action_probs /= total
         return action_probs
+
+    @torch.no_grad()
+    def search(self, state: Connect4, add_noise: bool = True) -> np.ndarray:
+        """Run MCTS from the given state (single-game mode).
+
+        Args:
+            state: current game state
+            add_noise: if True, add Dirichlet noise to root priors
+
+        Returns:
+            pi: move probability distribution of shape (cols,)
+        """
+        root = self._init_root(state, add_noise)
+
+        for _ in range(self.config.num_simulations):
+            leaf, terminal_value = self.select_leaf(root, self.config.c_puct)
+
+            if terminal_value is not None:
+                leaf.backpropagate(terminal_value)
+            else:
+                child_valid = leaf.state.get_valid_moves()
+                child_policy, value = self.model.predict(
+                    leaf.state.get_canonical_board(), child_valid
+                )
+                leaf.expand(child_policy, child_valid)
+                leaf.backpropagate(value)
+
+        return self.get_action_probs(root, self.config.cols)
 
